@@ -46,7 +46,7 @@ export function apply(ctx: Context): void {
     }),
   }, ManagedSkillsTab))
 
-  ctx.inject(['remote.mcpManager'], (mcpScope: Context) => {
+  ctx.inject(['remote.mcpManager', 'configForms'], (mcpScope: Context) => {
     const actions = createManagedMcp(mcpScope)
     mcpScope.effect(() => mcpScope.locale.register(MCP_NAMESPACE, managedMcpDictionaries), 'skills-mcp: MCP dictionaries')
     mcpScope.slots.inject('plugins.tab', () => mcpScope.slots.register({
