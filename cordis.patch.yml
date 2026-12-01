@@ -1,0 +1,4 @@
+# Layer applied when a profile installs this bundle.
+- insert:
+    - id: skills-mcp
+      name: dsh-plugin-skills-mcp
