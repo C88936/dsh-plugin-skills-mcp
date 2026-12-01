@@ -46,7 +46,7 @@
   "homepage": "https://github.com/C88936/dsh-plugin-skills-mcp#readme",
   "scripts": {
     "build": "node scripts/build-client.mjs && tsc -p tsconfig.host.json",
-    "test": "node tests/client-smoke.mjs"
+    "test": "node tests/client-smoke.mjs && node tests/registration-smoke.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",
