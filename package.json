@@ -1,0 +1,72 @@
+{
+  "name": "dsh-plugin-skills-mcp",
+  "version": "0.1.0",
+  "description": "Skill catalog and MCP server management for DeepSeek Harness: browse, inspect and invoke Skills, and edit MCP servers from one panel",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "lib/types/**/*.d.ts",
+    "lib/types/**/*.d.ts.map",
+    "lib/**/*.js.map",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "skills",
+    "mcp"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/C88936/dsh-plugin-skills-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/C88936/dsh-plugin-skills-mcp/issues"
+  },
+  "homepage": "https://github.com/C88936/dsh-plugin-skills-mcp#readme",
+  "scripts": {
+    "build": "node scripts/build-client.mjs && tsc -p tsconfig.host.json",
+    "test": "node tests/client-smoke.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12",
+    "typescript": "^6.0.3"
+  },
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2 <0.3.0"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.2.0-alpha.2"
+  }
+}
