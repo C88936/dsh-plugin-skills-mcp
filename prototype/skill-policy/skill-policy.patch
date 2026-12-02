@@ -1,0 +1,1509 @@
+﻿diff --git a/apps/vscode/src/host/boot.ts b/apps/vscode/src/host/boot.ts
+index 194c2ea266..2bf1a1c59e 100644
+--- a/apps/vscode/src/host/boot.ts
++++ b/apps/vscode/src/host/boot.ts
+@@ -15,6 +15,7 @@ import type { Context } from '@deepseek-ai/cordis'
+ import type { ProfileContext } from '@deepseek-ai/dsh-app-boot'
+ import { WorkspaceRegistration } from './workspace-registration.ts'
+ import { registerManagedExtensions, type ExtensionSkillRegistry } from './managed-extensions.ts'
++import { applyExcludedSkills, readDisabledSkills } from './skill-policy.ts'
+ 
+ /** Profile name; also the name recorded in `profileContext`. */
+ const NAME = 'dsh'
+@@ -436,6 +437,9 @@ export async function bootDsh(options: BootDshOptions): Promise<DshApplication>
+     telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED,
+   }
+   const patches = appBoot.readProfilePatches(NAME, profileContext, profile)
++  // Apply the durable Skill policy to every preset before the Loader reads it;
++  // a toggle needs a Host restart because preset configs are fixed at boot.
++  applyExcludedSkills(patches, readDisabledSkills(profileContext.home))
+   // The packaged Skill library lives beside the extension, so it joins the
+   // composition as an in-memory row rather than an overlay file.
+   patches.push({
+@@ -473,7 +477,7 @@ export async function bootDsh(options: BootDshOptions): Promise<DshApplication>
+   await skillCatalog.plugin(skillFiles)
+   const localSkills = skillCatalog.get('skills') as ExtensionSkillRegistry | undefined
+   if (localSkills === undefined) throw new Error('dsh: the local Skill catalog is unavailable')
+-  registerManagedExtensions(ctx, { cwd, localSkills })
++  registerManagedExtensions(ctx, { cwd, home: profileContext.home, localSkills })
+   const loadAnchors = [
+     installAnchor,
+     ...profile.layers.map(layer => join(layer.packageDir, 'package.json')),
+diff --git a/apps/vscode/src/host/managed-extensions.ts b/apps/vscode/src/host/managed-extensions.ts
+index 86361697f4..a9501157bf 100644
+--- a/apps/vscode/src/host/managed-extensions.ts
++++ b/apps/vscode/src/host/managed-extensions.ts
+@@ -2,6 +2,7 @@
+ import { isAbsolute, normalize } from 'node:path'
+ import type { Context } from '@deepseek-ai/cordis'
+ import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
++import { readDisabledSkills, writeDisabledSkills } from './skill-policy.ts'
+ 
+ interface Skill {
+   readonly name: string
+@@ -11,19 +12,73 @@ interface Skill {
+   readonly invocation: { readonly userInvocable: boolean }
+ }
+ 
++/** One rejected skill entry the provider could not load. */
++export interface SkillSkip {
++  readonly path: string
++  readonly reason: string
++}
++
++/** One directory a provider scanned for skills. */
++export interface SkillRoot {
++  readonly path: string
++  readonly source: string
++}
++
++/** One provider catalog observation, including the diagnostics a consumer may display. */
++export interface SkillCatalogSnapshot {
++  readonly skills: readonly Skill[]
++  readonly skipped?: readonly SkillSkip[]
++  readonly roots?: readonly SkillRoot[]
++}
++
+ /** Skill catalog methods shared by the Host and the owner-only local catalog. */
+ export interface ExtensionSkillRegistry {
+   /** Read the catalog for the selected workspace. */
+   list(options?: { cwd?: string | undefined }): Promise<Skill[]>
+   /** Read the selected entry and its instructions. */
+   get(name: string, options?: { cwd?: string | undefined }): Promise<(Skill & { content: string }) | undefined>
++  /** Read the catalog together with rejected entries and scanned roots. */
++  snapshot?(options?: { cwd?: string | undefined }): Promise<SkillCatalogSnapshot>
++  /** Discard cached catalogs so the next read rescans every provider. */
++  invalidate?(): void
+ }
+ 
+ interface ManagedRoutesOptions {
+   readonly cwd: string
++  readonly home: string
+   readonly localSkills: ExtensionSkillRegistry
+ }
+ 
++/** The DSH home and log sink one policy request resolves against. */
++export interface SkillPolicyRouteContext {
++  /** Absolute DSH home that owns the policy file. */
++  readonly home: string
++  /** Diagnostic sink for a failed read or write. */
++  readonly warn: (message: string) => void
++}
++
++/**
++ * Read or replace the durable disabled-skill list.
++ * @param request - the `api/vscode.skills.policy` request; POST carries `{ disabled: string[] }`.
++ * @param context - the DSH home and log sink.
++ * @returns the current list, or the written list with `restartRequired`.
++ */
++export async function handleSkillPolicyRoute(request: Request, context: SkillPolicyRouteContext): Promise<Response> {
++  try {
++    if (request.method === 'GET') return Response.json({ disabled: readDisabledSkills(context.home) })
++    if (request.method !== 'POST') return Response.json({ error: 'method-not-allowed' }, { status: 405 })
++    const body: unknown = await request.json()
++    if (!isRecord(body) || !Array.isArray(body.disabled)) return Response.json({ error: 'invalid-body' }, { status: 400 })
++    if (body.disabled.some(name => typeof name !== 'string')) return Response.json({ error: 'invalid-name' }, { status: 400 })
++    const disabled = writeDisabledSkills(context.home, body.disabled)
++    return Response.json({ disabled, restartRequired: true })
++  } catch (error) {
++    const reason = error instanceof Error ? error.message : String(error)
++    context.warn(`dsh: /api/vscode.skills.policy failed: ${reason}`)
++    return Response.json({ error: 'policy-failed', detail: reason }, { status: 500 })
++  }
++}
++
+ /** Services and limits one Skill-catalog request resolves against. */
+ export interface SkillRouteContext {
+   /** Working directory the window bound. */
+@@ -62,9 +117,30 @@ export async function handleSkillRoute(request: Request, context: SkillRouteCont
+     const cwd = query.get('scope') === 'global' ? undefined : requestedCwd || context.cwd
+     const name = query.get('name')
+     if (name === null) {
+-      const catalog = new Map((await skills.list({ cwd })).map(item => [item.name, item]))
+-      for (const item of await context.localSkills.list({ cwd })) catalog.set(item.name, item)
+-      return Response.json([...catalog.values()].filter(item => item.invocation.userInvocable))
++      if (query.get('refresh') === '1') {
++        skills.invalidate?.()
++        context.localSkills.invalidate?.()
++      }
++      const catalog = new Map<string, Skill>()
++      const skipped = new Map<string, SkillSkip>()
++      const roots = new Map<string, SkillRoot>()
++      const read = async (registry: ExtensionSkillRegistry): Promise<void> => {
++        if (registry.snapshot === undefined) {
++          for (const item of await registry.list({ cwd })) catalog.set(item.name, item)
++          return
++        }
++        const snapshot = await registry.snapshot({ cwd })
++        for (const item of snapshot.skills) catalog.set(item.name, item)
++        for (const skip of snapshot.skipped ?? []) if (!skipped.has(skip.path)) skipped.set(skip.path, skip)
++        for (const root of snapshot.roots ?? []) if (!roots.has(root.path)) roots.set(root.path, root)
++      }
++      await read(skills)
++      await read(context.localSkills)
++      return Response.json({
++        skills: [...catalog.values()].filter(item => item.invocation.userInvocable),
++        skipped: [...skipped.values()],
++        roots: [...roots.values()],
++      })
+     }
+     const item = await context.localSkills.get(name, { cwd }) ?? await skills.get(name, { cwd })
+     return item?.invocation.userInvocable === true ? Response.json(item) : Response.json({ error: 'skill-not-found' }, { status: 404 })
+@@ -104,9 +180,24 @@ export function registerManagedExtensions(ctx: Context, options: ManagedRoutesOp
+         warn: message => { child.logger.warn(message) },
+       }),
+     }), 'vscode: skill catalog route')
++    child.effect(() => connection.fetch.register({
++      path: '/api/vscode.skills.policy', methods: ['GET', 'POST'], requestBody: 'buffered',
++      fetch: async request => await handleSkillPolicyRoute(request, {
++        home: options.home,
++        warn: message => { child.logger.warn(message) },
++      }),
++    }), 'vscode: skill policy route')
+   })
+ }
+ 
++/**
++ * @param value - candidate value from the parsed request body.
++ * @returns whether the value is a plain object record.
++ */
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value)
++}
++
+ /**
+  * @param left - first path.
+  * @param right - second path.
+diff --git a/apps/vscode/src/host/skill-policy.ts b/apps/vscode/src/host/skill-policy.ts
+new file mode 100644
+index 0000000000..9ab6537621
+--- /dev/null
++++ b/apps/vscode/src/host/skill-policy.ts
+@@ -0,0 +1,101 @@
++/**
++ * Durable per-user skill enablement for the VS Code Skills page.
++ *
++ * The list lives beside the DSH home and is applied to every agent-preset
++ * patch before the Host boots, so each preset's `tool-skill` entry receives
++ * `excludedSkills` and the model catalog and named loads both omit disabled
++ * skills. Applying it needs a Host restart because preset configs are read
++ * during boot.
++ * @module @deepseek-ai/dsh-vscode/host/skill-policy
++ */
++import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
++import { join } from 'node:path'
++
++/** Policy file name, relative to the DSH home. */
++const POLICY_FILE = 'skills-disabled.json'
++
++/** The registry's public kebab-case skill name grammar. */
++const SKILL_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/
++
++/**
++ * Read the disabled skill names stored for one DSH home.
++ * @param home - absolute DSH home directory.
++ * @returns validated names, or an empty list when the file is absent or malformed.
++ */
++export function readDisabledSkills(home: string): string[] {
++  let raw: string
++  try {
++    raw = readFileSync(join(home, POLICY_FILE), 'utf8')
++  } catch {
++    // A missing policy file is the ordinary "nothing disabled" state.
++    return []
++  }
++  let parsed: unknown
++  try {
++    parsed = JSON.parse(raw)
++  } catch {
++    // A malformed policy file must not prevent the Host from booting.
++    return []
++  }
++  if (!isRecord(parsed) || !Array.isArray(parsed.disabled)) return []
++  return parsed.disabled.filter((name): name is string => typeof name === 'string' && SKILL_NAME.test(name))
++}
++
++/**
++ * Persist the disabled skill names for one DSH home.
++ * @param home - absolute DSH home directory.
++ * @param names - candidate names; invalid and duplicate names are dropped.
++ * @returns the normalized list that was written.
++ */
++export function writeDisabledSkills(home: string, names: readonly unknown[]): string[] {
++  const normalized = [...new Set(names.filter((name): name is string => typeof name === 'string' && SKILL_NAME.test(name)))].sort()
++  mkdirSync(home, { recursive: true })
++  const path = join(home, POLICY_FILE)
++  const temporary = `${path}.${process.pid}.tmp`
++  writeFileSync(temporary, `${JSON.stringify({ disabled: normalized }, null, 2)}\n`, 'utf8')
++  renameSync(temporary, path)
++  return normalized
++}
++
++/**
++ * Apply the disabled list to every agent-preset row in a patch list.
++ *
++ * The patches are detached objects returned by `readProfilePatches`, so this
++ * mutation only affects the boot in progress. A preset row without a
++ * `tool-skill` entry keeps its own behavior; a present entry receives the list
++ * merged over its existing config.
++ * @param patches - detached patch list about to be handed to the Loader.
++ * @param names - validated disabled skill names.
++ */
++export function applyExcludedSkills(patches: readonly unknown[], names: readonly string[]): void {
++  if (names.length === 0) return
++  // The bundle presets are `insert` rows, while the VS Code preset overlays are
++  // top-level id-targeted replacements; both carry the whole `plugins` array.
++  const applyRow = (row: unknown): void => {
++    if (!isRecord(row) || row.name !== '@deepseek-ai/dsh-agent-preset') return
++    if (!isRecord(row.config) || !Array.isArray(row.config.plugins)) return
++    for (const plugin of row.config.plugins) {
++      if (!isRecord(plugin) || plugin.id !== 'tool-skill') continue
++      const config = isRecord(plugin.config) ? plugin.config : {}
++      const existing = Array.isArray(config.excludedSkills)
++        ? config.excludedSkills.filter((name): name is string => typeof name === 'string')
++        : []
++      // Union: a deployment overlay may already hide shipped skills.
++      plugin.config = { ...config, excludedSkills: [...new Set([...existing, ...names])] }
++    }
++  }
++  for (const patch of patches) {
++    if (!isRecord(patch)) continue
++    applyRow(patch)
++    if (!Array.isArray(patch.insert)) continue
++    for (const row of patch.insert) applyRow(row)
++  }
++}
++
++/**
++ * @param value - candidate value from a JSON or patch boundary.
++ * @returns whether the value is a plain object record.
++ */
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value)
++}
+diff --git a/apps/vscode/tests/managed-extensions.spec.ts b/apps/vscode/tests/managed-extensions.spec.ts
+index 79a58a13b6..6627b8f111 100644
+--- a/apps/vscode/tests/managed-extensions.spec.ts
++++ b/apps/vscode/tests/managed-extensions.spec.ts
+@@ -3,7 +3,10 @@
+  * structured failures the webview turns into its retry state.
+  */
+ import { describe, expect, it, vi } from 'vitest'
+-import { handleSkillRoute, type ExtensionSkillRegistry, type SkillRouteContext } from '../src/host/managed-extensions.ts'
++import { mkdtemp, rm } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { handleSkillPolicyRoute, handleSkillRoute, type ExtensionSkillRegistry, type SkillRouteContext } from '../src/host/managed-extensions.ts'
+ 
+ /** One catalog entry the route may return. */
+ interface CatalogEntry {
+@@ -66,10 +69,36 @@ describe('handleSkillRoute', () => {
+       localSkills: registry([entry('local-skill'), entry('shared', true, 'project-local')]),
+     })
+     expect(response.status).toBe(200)
+-    const items = await response.json() as CatalogEntry[]
+-    expect(items.map(item => item.name).sort()).toEqual(['host-skill', 'local-skill', 'shared'])
++    const body = await response.json() as { skills: CatalogEntry[] }
++    expect(body.skills.map(item => item.name).sort()).toEqual(['host-skill', 'local-skill', 'shared'])
+     // The local catalog wins a duplicate name.
+-    expect(items.find(item => item.name === 'shared')?.source).toBe('project-local')
++    expect(body.skills.find(item => item.name === 'shared')?.source).toBe('project-local')
++  })
++
++  it('returns rejected entries and scanned roots, and forces a rescan when refresh is requested', async () => {
++    const snapshot = vi.fn(async () => ({
++      skills: [entry('local-skill')],
++      skipped: [{ path: 'C:/ws/.dsh/skills/bad/SKILL.md', reason: 'invalid skill name "日报书写"' }],
++      roots: [{ path: 'C:/ws/.dsh/skills', source: 'project-dsh' }],
++    }))
++    const invalidate = vi.fn()
++    const local: ExtensionSkillRegistry = {
++      list: vi.fn(async () => [entry('local-skill')]),
++      get: vi.fn(async () => undefined),
++      snapshot,
++      invalidate,
++    }
++    const { response } = await request('api/vscode.skills?cwd=C:/ws&scope=project&refresh=1', { localSkills: local })
++    expect(response.status).toBe(200)
++    const body = await response.json() as {
++      skills: CatalogEntry[]
++      skipped: { path: string; reason: string }[]
++      roots: { path: string; source: string }[]
++    }
++    expect(body.skills.map(item => item.name)).toEqual(['host-skill', 'local-skill'])
++    expect(body.skipped).toEqual([{ path: 'C:/ws/.dsh/skills/bad/SKILL.md', reason: 'invalid skill name "日报书写"' }])
++    expect(body.roots).toEqual([{ path: 'C:/ws/.dsh/skills', source: 'project-dsh' }])
++    expect(invalidate).toHaveBeenCalledOnce()
+   })
+ 
+   it('returns one skill, preferring the local catalog, and refuses a missing or hidden entry', async () => {
+@@ -122,3 +151,28 @@ describe('handleSkillRoute', () => {
+     expect(listed.response.status).toBe(200)
+   })
+ })
++
++describe('handleSkillPolicyRoute', () => {
++  it('reads an empty list, writes a validated list, and rejects a non-string name', async () => {
++    const home = await mkdtemp(join(tmpdir(), 'dsh-skill-policy-route-'))
++    try {
++      const warn = vi.fn()
++      const read = await handleSkillPolicyRoute(new Request('http://localhost/api/vscode.skills.policy'), { home, warn })
++      expect(await read.json()).toEqual({ disabled: [] })
++
++      const write = await handleSkillPolicyRoute(new Request('http://localhost/api/vscode.skills.policy', {
++        method: 'POST',
++        body: JSON.stringify({ disabled: ['beta', 'alpha'] }),
++      }), { home, warn })
++      expect(await write.json()).toEqual({ disabled: ['alpha', 'beta'], restartRequired: true })
++
++      const invalid = await handleSkillPolicyRoute(new Request('http://localhost/api/vscode.skills.policy', {
++        method: 'POST',
++        body: JSON.stringify({ disabled: [42] }),
++      }), { home, warn })
++      expect(invalid.status).toBe(400)
++    } finally {
++      await rm(home, { recursive: true, force: true })
++    }
++  })
++})
+diff --git a/apps/vscode/tests/skill-policy.spec.ts b/apps/vscode/tests/skill-policy.spec.ts
+new file mode 100644
+index 0000000000..e838fbe8a6
+--- /dev/null
++++ b/apps/vscode/tests/skill-policy.spec.ts
+@@ -0,0 +1,69 @@
++import { afterEach, describe, expect, it } from 'vitest'
++import { mkdtemp, rm } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { applyExcludedSkills, readDisabledSkills, writeDisabledSkills } from '../src/host/skill-policy.ts'
++
++/** Every temp home created by this file, removed after each test. */
++const homes: string[] = []
++afterEach(async () => {
++  for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true })
++})
++
++async function tempHome(): Promise<string> {
++  const dir = await mkdtemp(join(tmpdir(), 'dsh-skill-policy-'))
++  homes.push(dir)
++  return dir
++}
++
++describe('skill policy', () => {
++  it('merges the disabled list into every preset tool-skill row', () => {
++    const inserted = {
++      id: 'tool-skill',
++      name: '@deepseek-ai/dsh-tool-skill',
++      config: { catalogDescriptionMaxLength: 40, excludedSkills: ['deployment-hidden'] },
++    }
++    const overlayRow = {
++      id: 'preset-standard',
++      name: '@deepseek-ai/dsh-agent-preset',
++      config: { plugins: [inserted] },
++    }
++    const patches = [
++      { insert: [{ id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: { plugins: [inserted] } }] },
++      { insert: [{ id: 'other', name: 'unrelated', config: {} }] },
++      overlayRow,
++    ]
++
++    applyExcludedSkills(patches, ['alpha', 'beta'])
++
++    expect(inserted.config).toEqual({
++      catalogDescriptionMaxLength: 40,
++      excludedSkills: ['deployment-hidden', 'alpha', 'beta'],
++    })
++    expect(overlayRow.config.plugins[0]).toBe(inserted)
++  })
++
++  it('leaves the patches untouched when nothing is disabled', () => {
++    const toolSkill = { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill', config: {} }
++    const patches = [{ insert: [{ id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: { plugins: [toolSkill] } }] }]
++
++    applyExcludedSkills(patches, [])
++
++    expect(toolSkill.config).toEqual({})
++  })
++
++  it('round-trips the list and drops names that are not kebab-case', async () => {
++    const home = await tempHome()
++    expect(readDisabledSkills(home)).toEqual([])
++
++    expect(writeDisabledSkills(home, ['zeta', 'alpha', 'alpha', 'Bad Name', '日报'])).toEqual(['alpha', 'zeta'])
++    expect(readDisabledSkills(home)).toEqual(['alpha', 'zeta'])
++  })
++
++  it('treats a malformed policy file as an empty list', async () => {
++    const home = await tempHome()
++    const { writeFile } = await import('node:fs/promises')
++    await writeFile(join(home, 'skills-disabled.json'), '{ not json', 'utf8')
++    expect(readDisabledSkills(home)).toEqual([])
++  })
++})
+diff --git a/apps/vscode/tests/skills-mcp.integration.spec.ts b/apps/vscode/tests/skills-mcp.integration.spec.ts
+index 2d939767aa..ab05e31c33 100644
+--- a/apps/vscode/tests/skills-mcp.integration.spec.ts
++++ b/apps/vscode/tests/skills-mcp.integration.spec.ts
+@@ -3,7 +3,7 @@
+  * route answers from the mounted registries, and the MCP service the tab calls
+  * over Remote is mounted.
+  */
+-import { mkdtempSync, rmSync } from 'node:fs'
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { afterEach, describe, expect, it } from 'vitest'
+@@ -30,6 +30,10 @@ describe('skills and MCP composition', () => {
+     const storageDir = mkdtempSync(join(tmpdir(), 'dsh-skills-mcp-'))
+     roots.push(storageDir)
+     process.env.DSH_HOME = join(storageDir, 'home')
++    // A stored policy must survive a real boot: the Host reads it while
++    // composing the presets, before any session exists.
++    mkdirSync(join(storageDir, 'home'), { recursive: true })
++    writeFileSync(join(storageDir, 'home', 'skills-disabled.json'), JSON.stringify({ disabled: ['disabled-skill'] }), 'utf8')
+     const app = await bootDsh({
+       extensionPath,
+       storageDir,
+@@ -51,7 +55,10 @@ describe('skills and MCP composition', () => {
+       warn: message => { throw new Error(message) },
+     })
+     expect(response.status).toBe(200)
+-    expect(Array.isArray(await response.json())).toBe(true)
++    const body = await response.json() as { skills: unknown[]; skipped?: unknown[]; roots?: unknown[] }
++    expect(Array.isArray(body.skills)).toBe(true)
++    expect(Array.isArray(body.skipped)).toBe(true)
++    expect(Array.isArray(body.roots)).toBe(true)
+ 
+     // The MCP tab reads this service over Remote; without it the tab cannot list servers.
+     expect(app.ctx.get('mcpManager')).toBeDefined()
+diff --git a/docs/subsystems/skills.md b/docs/subsystems/skills.md
+index 9c644b2f2b..56c8bfec83 100644
+--- a/docs/subsystems/skills.md
++++ b/docs/subsystems/skills.md
+@@ -14,7 +14,7 @@ The registry is host+per-scope layered, the shape the [tools registry](tools.md)
+ 
+ Within one layer, duplicate names resolve by rank, provider order, then local order; summaries sort by name. A rejected `list()` is logged and omitted from an incomplete observation, while an explicit incomplete observation contributes usable candidates without making the result cacheable; malformed candidates fail fast as `SkillError` with `SKILL_INVALID_DEFINITION`. Each provider factory receives a registration-scoped control whose `invalidate()` clears completed catalogs only while that exact registration remains active and whose signal aborts on failed registration or disposal. An in-flight discovery retries once when its provider generation changes; a second change returns the latest candidates incomplete and uncached. Provider and runtime mutations emit the unfiltered `skills/change` invalidation event; it carries no diff, so consumers refetch `snapshot()` with their own lookup options.
+ 
+-An array returned by `SkillProvider.list()` is complete-discovery shorthand. `SkillProviderObservation` lets a provider expose candidates that remain directly loadable while reporting that the observation is not authoritative.
++An array returned by `SkillProvider.list()` is complete-discovery shorthand. `SkillProviderObservation` lets a provider expose candidates that remain directly loadable while reporting that the observation is not authoritative; it may also report the roots it scanned and the entries it rejected with actionable reasons, which consumers use to explain an empty catalog.
+ 
+ ```ts type-equiv
+ /** Provider candidates plus whether the current discovery is authoritative. */
+@@ -23,6 +23,10 @@ interface SkillProviderObservation {
+   readonly candidates: readonly SkillCandidate[]
+   /** Whether discovery completed and these candidates may be cached. */
+   readonly complete: boolean
++  /** Entries the provider found but rejected, when it can report them. */
++  readonly skipped?: readonly SkillSkip[]
++  /** Roots the provider scanned, when it can report them. */
++  readonly roots?: readonly SkillRootObservation[]
+ }
+ ```
+ 
+@@ -127,7 +131,7 @@ interface SkillSummary {
+ 
+ `ctx.skills.list()` preserves all four policy combinations. `isModelInvocable(skill)` and `isUserInvocable(skill)` read the corresponding required field. A model-only skill sets `{ modelInvocable: true, userInvocable: false }`, a user-only skill sets `{ modelInvocable: false, userInvocable: true }`, and setting both fields to `false` keeps the skill available only through trusted `ctx.skills.get()` callers. The local provider reads the exact kebab-case frontmatter keys `disable-model-invocation` and `user-invocable`, defaults omitted fields to `true`, and projects every parsed skill into this normalized policy.
+ 
+-`SkillCatalogSnapshot` distinguishes authoritative absence from transient provider failure or a catalog that kept changing during discovery. `skills` contains the sorted invocation-neutral summaries collected in that observation; `complete` is true only when every registered provider completed without a concurrent catalog revision. Incomplete snapshots are not cached, so the next lookup retries discovery; each consumer decides how to present the partial result.
++`SkillCatalogSnapshot` distinguishes authoritative absence from transient provider failure or a catalog that kept changing during discovery. `skills` contains the sorted invocation-neutral summaries collected in that observation; `complete` is true only when every registered provider completed without a concurrent catalog revision. `skipped` lists rejected entries with actionable reasons and `roots` lists the scanned roots, both deduplicated by path, so a consumer can explain an empty catalog without re-reading the filesystem. Incomplete snapshots are not cached, so the next lookup retries discovery; each consumer decides how to present the partial result. The registry's own `invalidate()` clears cached catalogs and emits `skills/change` for a consumer that owns an explicit refresh, such as the VS Code Skills page.
+ 
+ ```ts type-equiv
+ /** One catalog observation plus whether discovery completed within a stable catalog revision. */
+@@ -136,6 +140,10 @@ interface SkillCatalogSnapshot {
+   readonly skills: SkillSummary[]
+   /** Whether every registered provider completed without a concurrent catalog revision. */
+   readonly complete: boolean
++  /** Entries that were found but rejected, deduplicated by path. */
++  readonly skipped: readonly SkillSkip[]
++  /** Roots scanned by the contributing providers, deduplicated by path. */
++  readonly roots: readonly SkillRootObservation[]
+ }
+ ```
+ 
+diff --git a/docs/subsystems/skills.zh.md b/docs/subsystems/skills.zh.md
+index 72defb9e6e..bbce02162e 100644
+--- a/docs/subsystems/skills.zh.md
++++ b/docs/subsystems/skills.zh.md
+@@ -23,6 +23,10 @@ interface SkillProviderObservation {
+   readonly candidates: readonly SkillCandidate[]
+   /** Whether discovery completed and these candidates may be cached. */
+   readonly complete: boolean
++  /** Entries the provider found but rejected, when it can report them. */
++  readonly skipped?: readonly SkillSkip[]
++  /** Roots the provider scanned, when it can report them. */
++  readonly roots?: readonly SkillRootObservation[]
+ }
+ ```
+ 
+@@ -136,6 +140,10 @@ interface SkillCatalogSnapshot {
+   readonly skills: SkillSummary[]
+   /** Whether every registered provider completed without a concurrent catalog revision. */
+   readonly complete: boolean
++  /** Entries that were found but rejected, deduplicated by path. */
++  readonly skipped: readonly SkillSkip[]
++  /** Roots scanned by the contributing providers, deduplicated by path. */
++  readonly roots: readonly SkillRootObservation[]
+ }
+ ```
+ 
+diff --git a/docs/vscode/USER_GUIDE.md b/docs/vscode/USER_GUIDE.md
+index 91867386bc..d28e896550 100644
+--- a/docs/vscode/USER_GUIDE.md
++++ b/docs/vscode/USER_GUIDE.md
+@@ -148,3 +148,26 @@ DSH 应用在 VS Code 扩展旁以独立进程启动，页面通过 stdio 桥接
+ | Office 载荷 | Python 3.12.14 |
+ | VS Code 引擎 | ^1.96.0 |
+ | 安装包 | `dsh-vscode.vsix`，约 309 MB |
++
++## 七、技能与权限排障
++
++### 技能放进去了，Skills 面板不显示
++
++- 位置必须是 `<项目根>/.dsh/skills/<名字>/SKILL.md` 或 `<项目根>/.agents/skills/<名字>/SKILL.md`；`<项目根>` 是当前工作区向上最近的 `.git` 目录，没有 `.git` 时就是工作区目录。放在子目录里的 `.dsh` 不会被读到。
++- 需要跨项目使用时放到 `%USERPROFILE%\.agents\skills\<名字>\SKILL.md`；VS Code 与桌面端都会扫描这个共享目录。
++- `SKILL.md` 第一行必须是 `---`，且不能带 UTF-8 BOM；frontmatter 的 `name` 只能用小写字母、数字和单个连字符（例如 `daily-report`），中文名或大写名会被跳过。
++- 面板为空时会列出"已扫描的目录"和无法加载的文件及原因；按提示修好后点"刷新"。刷新后仍未出现时重启一次 VS Code，让 Host 重新读取。
++
++### 加载 `skill-creator` 报 unknown
++
++- `skill-creator` 随 VSIX 分发，位于扩展目录的 `profile/skills`；`0.2.3-alpha.2` 及以上版本自带。
++- 旧版本升级即可；无法升级时把它复制到 `%USERPROFILE%\.agents\skills\skill-creator\`，新会话即可使用。
++- 验证方式：新会话输入 `/skill-creator` 能看到补全，或让 Agent 用 `skill` 工具加载它并返回文件路径。
++
++### 命令执行报 Windows 沙箱错误（win32 5）
++
++- 这是工作区目录的 Windows 权限问题：Agent 无法在该目录上授予沙箱所需的权限，命令没有执行。
++- 先在该会话把权限模式切到「完全访问」，可以继续工作。
++- 要长期在沙箱模式下使用这个目录：保持「完全访问」，让 Agent 加载 `diagnose-windows-sandbox-acl` 技能并执行它给出的命令；该命令会备份、改写并校验权限，同时打印回滚命令，完成后可以切回沙箱模式。
++- 目录所有者不是当前账号时，先在资源管理器里把所有者改成自己，再执行上面的修复。
++- 目录位于网络映射盘或移动盘时，ACL 方式不适用，直接使用「完全访问」。
+diff --git a/packages/client/ui-agent-preset/src/client/ManagedExtensions.module.css b/packages/client/ui-agent-preset/src/client/ManagedExtensions.module.css
+index a905806741..d9df94f2bd 100644
+--- a/packages/client/ui-agent-preset/src/client/ManagedExtensions.module.css
++++ b/packages/client/ui-agent-preset/src/client/ManagedExtensions.module.css
+@@ -218,6 +218,59 @@
+   color: var(--dsw-alias-label-tertiary);
+ }
+ 
++.diagnostics {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  max-width: 560px;
++  margin-top: 8px;
++  text-align: left;
++}
++
++.diagnosticsTitle {
++  margin: 0;
++  font-size: 12px;
++  line-height: 18px;
++  color: var(--dsw-alias-label-secondary);
++}
++
++.diagnosticsList {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  max-height: 168px;
++  margin: 0;
++  padding: 0;
++  overflow: auto;
++  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
++  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
++  list-style: none;
++}
++
++.diagnosticsList li {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  word-break: break-all;
++}
++
++.diagnosticsList code {
++  font-size: 11px;
++  color: var(--dsw-alias-label-primary);
++}
++
++.diagnosticsList span {
++  font-size: 12px;
++  line-height: 18px;
++  color: var(--dsw-alias-label-tertiary);
++}
++
++.cardEnd {
++  display: flex;
++  align-items: center;
++  margin-left: auto;
++}
++
+ .empty > button {
+   margin-top: 8px;
+ }
+diff --git a/packages/client/ui-agent-preset/src/client/ManagedMcpTab.tsx b/packages/client/ui-agent-preset/src/client/ManagedMcpTab.tsx
+index 536adb92f1..ef6aff12ac 100644
+--- a/packages/client/ui-agent-preset/src/client/ManagedMcpTab.tsx
++++ b/packages/client/ui-agent-preset/src/client/ManagedMcpTab.tsx
+@@ -617,7 +617,7 @@ function ImportDialog({ t, busy, text, parsed, duplicate, dropActive, setDropAct
+   apply: () => void
+ }) {
+   const fileInput = useRef<HTMLInputElement>(null)
+-  return <Modal open title={t('json')} description={t('jsonHint')} closeLabel={t('close')} className={css.dialog}
++  return <Modal open title={t('json')} description={t('jsonHint')} closeLabel={t('close')} className={css.dialog ?? ''}
+     onClose={() => { if (!busy) close() }} footer={<>
+       <Button variant="outline" disabled={busy} onClick={close}>{t('cancel')}</Button>
+       <Button variant="primary" disabled={busy || parsed === undefined || duplicate} onClick={apply}>{t('import')}</Button>
+diff --git a/packages/client/ui-agent-preset/src/client/ManagedSkillsTab.tsx b/packages/client/ui-agent-preset/src/client/ManagedSkillsTab.tsx
+index addee1e887..90cec5231f 100644
+--- a/packages/client/ui-agent-preset/src/client/ManagedSkillsTab.tsx
++++ b/packages/client/ui-agent-preset/src/client/ManagedSkillsTab.tsx
+@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
+ import {
+   Button, DetailDocument, detailDocumentState, IconChevronDownOutlineRegular, IconEllipsisOutlineRegular,
+   IconPlusOutlineRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, IconSkillOutlineRegular,
+-  IconWarningOutlineRegular, Input, Menu, Tag, useDetailDocumentLabels,
++  IconWarningOutlineRegular, Input, Menu, Switch, Tag, useDetailDocumentLabels,
+ } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+ import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
+@@ -17,6 +17,22 @@ interface Skill {
+   readonly path?: string
+   readonly content?: string
+ }
++/** One rejected skill file the provider could not load. */
++interface SkillSkip {
++  readonly path: string
++  readonly reason: string
++}
++/** One directory the provider scanned for skills. */
++interface SkillRoot {
++  readonly path: string
++  readonly source: string
++}
++/** The list response: the visible catalog plus the diagnostics that explain an empty one. */
++interface SkillCatalog {
++  readonly skills: readonly Skill[]
++  readonly skipped?: readonly SkillSkip[]
++  readonly roots?: readonly SkillRoot[]
++}
+ type Props = PropsLocale<'plugins.managedSkills'> & PropsRuntime<'plugins.tab'> & InjectFace<{
+   projectPath: string | null
+   launchWorkspacePath: string | undefined
+@@ -37,6 +53,11 @@ export function ManagedSkillsTab({ t, start, projectPath, launchWorkspacePath, o
+   const [scope, setScope] = useState<SkillScope>('global')
+   const [query, setQuery] = useState('')
+   const [skills, setSkills] = useState<readonly Skill[]>()
++  const [skipped, setSkipped] = useState<readonly SkillSkip[]>([])
++  const [roots, setRoots] = useState<readonly SkillRoot[]>([])
++  const [disabled, setDisabled] = useState<readonly string[]>([])
++  const [policyChanged, setPolicyChanged] = useState(false)
++  const [policyFailed, setPolicyFailed] = useState(false)
+   const [listFailed, setListFailed] = useState(false)
+   const [selected, setSelected] = useState<Skill>()
+   const [detail, setDetail] = useState<Skill>()
+@@ -57,16 +78,50 @@ export function ManagedSkillsTab({ t, start, projectPath, launchWorkspacePath, o
+ 
+   useEffect(() => {
+     const controller = new AbortController()
+-    const url = 'api/vscode.skills?' + new URLSearchParams({ cwd, scope: activeScope })
++    const params = new URLSearchParams({ cwd, scope: activeScope })
++    // The refresh button forces the provider to rescan instead of replaying its cache.
++    if (refresh > 0) params.set('refresh', '1')
+     setListFailed(false)
+-    void fetch(url, { signal: controller.signal }).then(async response => {
++    setSkipped([])
++    setRoots([])
++    void fetch(`api/vscode.skills?${params}`, { signal: controller.signal }).then(async response => {
+       if (!response.ok) throw new Error('skill-catalog')
+-      const items = await response.json() as Skill[]
+-      if (!controller.signal.aborted) setSkills(items.filter(skill => skill.source.startsWith('project-') === (activeScope === 'project')))
++      const catalog = await response.json() as SkillCatalog
++      if (controller.signal.aborted) return
++      setSkills(catalog.skills.filter(skill => skill.source.startsWith('project-') === (activeScope === 'project')))
++      setSkipped(catalog.skipped ?? [])
++      setRoots(catalog.roots ?? [])
+     }).catch(() => { if (!controller.signal.aborted) setListFailed(true) })
+     return () => { controller.abort(); detailRequest.current?.abort() }
+   }, [cwd, activeScope, refresh])
+ 
++  useEffect(() => {
++    const controller = new AbortController()
++    void fetch('api/vscode.skills.policy', { signal: controller.signal }).then(async response => {
++      if (!response.ok) throw new Error('skill-policy')
++      const body = await response.json() as { disabled?: readonly string[] }
++      if (!controller.signal.aborted) setDisabled(body.disabled ?? [])
++    }).catch(() => {
++      // The switch is optional for viewing; a failed read leaves every skill enabled.
++    })
++    return () => { controller.abort() }
++  }, [])
++
++  const toggle = (name: string, enabled: boolean): void => {
++    const next = enabled ? disabled.filter(item => item !== name) : [...disabled, name]
++    setPolicyFailed(false)
++    void fetch('api/vscode.skills.policy', {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({ disabled: next }),
++    }).then(async response => {
++      if (!response.ok) throw new Error('skill-policy-write')
++      const body = await response.json() as { disabled?: readonly string[] }
++      setDisabled(body.disabled ?? next)
++      setPolicyChanged(true)
++    }).catch(() => { setPolicyFailed(true) })
++  }
++
+   const open = (skill: Skill) => {
+     detailRequest.current?.abort()
+     const controller = new AbortController()
+@@ -229,11 +284,17 @@ export function ManagedSkillsTab({ t, start, projectPath, launchWorkspacePath, o
+                 </div>
+                 <span className={css.description}>{skill.description}</span>
+               </div>
++              <div className={css.cardEnd}>
++                <Switch checked={!disabled.includes(skill.name)} label={t('enable')}
++                  onChange={enabled => { toggle(skill.name, enabled) }} />
++              </div>
+             </li>
+           ))}
+         </ul>
+       )
+       : null}
++    {policyChanged ? <p className={css.formNote} role="status">{t('restartHint')}</p> : null}
++    {policyFailed ? <p className={css.error} role="alert">{t('policyFailed')}</p> : null}
+     {skills !== undefined && matches.length === 0
+       ? (
+         <div className={css.empty}>
+@@ -241,6 +302,21 @@ export function ManagedSkillsTab({ t, start, projectPath, launchWorkspacePath, o
+             ? <>
+               <p className={css.emptyTitle}>{t(activeScope === 'project' ? 'emptyProject' : 'emptyGlobal')}</p>
+               <p className={css.emptyText}>{t(activeScope === 'project' ? 'emptyProjectHint' : 'emptyGlobalHint')}</p>
++              {skipped.length === 0 ? null : <div className={css.diagnostics}>
++                <p className={css.diagnosticsTitle}>{t('skippedTitle')}</p>
++                <ul className={css.diagnosticsList}>
++                  {skipped.map(skip => (
++                    <li key={skip.path}><code>{skip.path}</code><span>{skip.reason}</span></li>
++                  ))}
++                </ul>
++                <p className={css.emptyText}>{t('skippedHint')}</p>
++              </div>}
++              {roots.length === 0 ? null : <details className={css.diagnostics}>
++                <summary className={css.diagnosticsTitle}>{t('rootsTitle')}</summary>
++                <ul className={css.diagnosticsList}>
++                  {roots.map(root => <li key={root.path}><code>{root.path}</code></li>)}
++                </ul>
++              </details>}
+               <Button variant="primary" size="sm" disabled={activeScope === 'project' && workspaceId === undefined}
+                 onClick={() => { start('skill-creator', workspaceId) }}>{t('create')}</Button>
+             </>
+diff --git a/packages/client/ui-agent-preset/src/client/locales/managed-skills.ts b/packages/client/ui-agent-preset/src/client/locales/managed-skills.ts
+index 9b81278066..be7e68682e 100644
+--- a/packages/client/ui-agent-preset/src/client/locales/managed-skills.ts
++++ b/packages/client/ui-agent-preset/src/client/locales/managed-skills.ts
+@@ -13,6 +13,9 @@ const en = {
+   noMatch: 'No skills match this search.', clearSearch: 'Clear search',
+   emptyGlobal: 'No skills installed', emptyGlobalHint: 'Add skills to your global skill directories, or create one with Skill Creator.',
+   emptyProject: 'No skills in this project', emptyProjectHint: 'Skills are read from this project\'s skill directories.',
++  skippedTitle: 'These skill files could not be loaded', skippedHint: 'Fix the file, then select Refresh.',
++  rootsTitle: 'Folders scanned',
++  enable: 'Enabled', restartHint: 'Restart the DSH Host to apply the change.', policyFailed: 'Could not save this skill setting.',
+ } as const
+ const zh: Record<keyof typeof en, string> = {
+   global: '全局', clear: '清空搜索', close: '关闭详情', more: '更多操作',
+@@ -29,6 +32,9 @@ const zh: Record<keyof typeof en, string> = {
+   noMatch: '没有匹配此搜索的技能。', clearSearch: '清空搜索',
+   emptyGlobal: '还没有安装技能', emptyGlobalHint: '将技能放入全局技能目录，或使用技能创建器新建一个。',
+   emptyProject: '此项目还没有技能', emptyProjectHint: '技能从本项目的技能目录中读取。',
++  skippedTitle: '这些技能文件无法加载', skippedHint: '修好文件后点“刷新”。',
++  rootsTitle: '已扫描的目录',
++  enable: '已启用', restartHint: '重启 DSH Host 后生效。', policyFailed: '无法保存这个技能设置。',
+ }
+ /** Dictionaries owned by the Skills tab. */
+ export const managedSkillDictionaries = { en, zh }
+diff --git a/packages/extensions/tool-cordis/src/providers.ts b/packages/extensions/tool-cordis/src/providers.ts
+index 54fd70f748..7191937d96 100644
+--- a/packages/extensions/tool-cordis/src/providers.ts
++++ b/packages/extensions/tool-cordis/src/providers.ts
+@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
+ import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot'
+ import { InspectError, type HostCordisInspectProviderRegistration } from '@deepseek-ai/dsh-cordis-host-runner'
+ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+-import { EVENT_API, queryEventApi, queryServiceApi } from './api-catalog.ts'
++import { EVENT_API, SERVICE_API, queryEventApi, queryServiceApi } from './api-catalog.ts'
+ import { queryLiveConfig } from './config.ts'
+ 
+ const EMPTY_INPUT = { type: 'object', properties: {}, additionalProperties: false } as const
+@@ -46,7 +46,7 @@ export function hostInspectProviders(ctx: Context): HostCordisInspectProviderReg
+       'Service',
+       'Progressive Host Service discovery: compact capability/signature directory, then one exact coding contract.',
+       'listService',
+-      input => queryServiceApi(readExact(input, 'service')) as unknown as JsonValue,
++      queryServiceWithHint,
+       SERVICE_INPUT,
+       SERVICE_OUTPUT,
+     ),
+@@ -93,6 +93,23 @@ export function hostInspectProviders(ctx: Context): HostCordisInspectProviderReg
+   ]
+ }
+ 
++/**
++ * Answer a Service inspect query. An unknown Service key reports the catalogued
++ * keys so the model can correct a misspelled name such as `skill` instead of
++ * concluding the Service does not exist.
++ * @param input - the method input; `service` selects one exact key.
++ * @returns the compact directory, or one Service contract.
++ */
++function queryServiceWithHint(input: JsonValue | undefined): JsonValue {
++  try {
++    return queryServiceApi(readExact(input, 'service')) as unknown as JsonValue
++  } catch (error) {
++    if (!(error instanceof Error) || !error.message.startsWith('no catalogued Service named')) throw error
++    const available = SERVICE_API.map(entry => entry.key).join(', ')
++    throw new Error(`${error.message}; available: ${available}`)
++  }
++}
++
+ function registration(
+   id: string,
+   description: string,
+diff --git a/packages/extensions/tool-cordis/tests/host.spec.ts b/packages/extensions/tool-cordis/tests/host.spec.ts
+index 2dd1cd9a6a..bee9ddb74f 100644
+--- a/packages/extensions/tool-cordis/tests/host.spec.ts
++++ b/packages/extensions/tool-cordis/tests/host.spec.ts
+@@ -49,6 +49,17 @@ describe('the cordis-inspect-providers host entry', () => {
+     await ctx.fiber.dispose()
+   })
+ 
++  it('names the catalogued Services when the inspected key is unknown', async () => {
++    const ctx = await host()
++    const service = hostInspectProviders(ctx).find(provider => provider.manifest.id === 'Service')
++    if (service === undefined) throw new Error('expected a Service provider')
++    await expect(Promise.resolve().then(() => service.query(
++      'listService',
++      { service: 'skill' },
++      { agent: undefined as never, signal: new AbortController().signal },
++    ))).rejects.toThrow(/no catalogued Service named "skill"; available: .*\bskills\b/u)
++  })
++
+   it('reports a missing Agent and an undeclared provider method with error codes', async () => {
+     const ctx = await host()
+     await ctx.plugin(CordisInspectProviders)
+diff --git a/packages/fs/tool-fs-search/src/search-core.ts b/packages/fs/tool-fs-search/src/search-core.ts
+index 970846b99a..88f92b0f02 100644
+--- a/packages/fs/tool-fs-search/src/search-core.ts
++++ b/packages/fs/tool-fs-search/src/search-core.ts
+@@ -252,6 +252,9 @@ export async function runRipgrep(
+     throw new SearchError(`${toolName} search command was killed by signal ${outcome.signal ?? '(unknown)'}`, 'SEARCH_FAILED')
+   }
+   if (outcome.exitCode !== 0 && outcome.exitCode !== 1) {
++    // ripgrep reports this notice and exits 2 when its filters leave no file
++    // to search. That is a valid empty search, not a failed one.
++    if (/No files were searched/i.test(stderr.text)) return { stdout: '', noMatches: true, workdir }
+     throw classifyRunFailure(toolName, outcome.exitCode, stderr.text, stderr.lossy)
+   }
+   const text = completeStdout(toolName, stdout, rawOutputMaxBytes)
+diff --git a/packages/fs/tool-fs-search/tests/tools.spec.ts b/packages/fs/tool-fs-search/tests/tools.spec.ts
+index a49682aaeb..ea46c52c50 100644
+--- a/packages/fs/tool-fs-search/tests/tools.spec.ts
++++ b/packages/fs/tool-fs-search/tests/tools.spec.ts
+@@ -585,6 +585,22 @@ describe('exit semantics and failure classification', () => {
+     expect(text(grep)).toBe('No matches found')
+   })
+ 
++  it('treats a filter that matches no files as an empty search rather than SEARCH_FAILED', async () => {
++    // ripgrep exits 2 with this notice when its glob/include filters leave no
++    // file to search; the search itself produced a valid empty result.
++    const { ctx, subprocess } = await setup()
++    subprocess.handler = () => runResult('', {
++      exitCode: 2,
++      stderr: { text: 'rg: No files were searched, which means ripgrep probably applied a filter you didn\'t expect.' },
++    })
++    const grep = await call(ctx, 'grep', { pattern: 'x', include: '**/cordis.patch.yml' })
++    expect(grep.isError).toBe(false)
++    expect(text(grep)).toBe('No matches found')
++    const glob = await call(ctx, 'glob', { pattern: '*.nope' })
++    expect(glob.isError).toBe(false)
++    expect(text(glob)).toBe('No files found')
++  })
++
+   it('a regex parse error classifies as SEARCH_INVALID_PATTERN', async () => {
+     const { ctx, subprocess } = await setup()
+     subprocess.handler = () => runResult('', { exitCode: 2, stderr: { text: 'rg: regex parse error:\n    (\nerror: unclosed group' } })
+diff --git a/packages/skill/skill-filesystem/README.md b/packages/skill/skill-filesystem/README.md
+index cfb2b047dc..5c91b1cc8a 100644
+--- a/packages/skill/skill-filesystem/README.md
++++ b/packages/skill/skill-filesystem/README.md
+@@ -82,7 +82,7 @@ Existing roots are watched, so adding, renaming, or deleting a skill (or editing
+ 
+ ### Observable success and failures
+ 
+-A valid skill under any scanned root appears in the session catalog sorted by name, and loading it returns the current file body. A file without valid frontmatter, an invalid name, or an invalid invocation value is skipped with a warning, so the model catalog receives no per-skill diagnostic and cannot distinguish an absent skill from an invalid one. A root whose discovery or file read fails is logged with its path and omitted; other roots remain available. The observation is incomplete and is retried on the next lookup rather than cached. The model catalog identifies incomplete discovery separately from confirmed absence. Loading a skill read directly from the host filesystem, from a bundled root or without a filesystem service, rejects when the read fails for a reason other than absence with `SkillError` `SKILL_READ_FAILED`, keeping the system error as `cause`; reads through the filesystem service keep its `FsError`.
++A valid skill under any scanned root appears in the session catalog sorted by name, and loading it returns the current file body. A file without valid frontmatter, an invalid name, or an invalid invocation value is skipped with a warning and reported in the observation's `skipped` list with an actionable reason, so a consumer can distinguish an absent skill from an invalid one; the model catalog still receives no per-skill diagnostic. A root whose discovery or file read fails is logged with its path and omitted; other roots remain available. The observation is incomplete and is retried on the next lookup rather than cached. The model catalog identifies incomplete discovery separately from confirmed absence. Loading a skill read directly from the host filesystem, from a bundled root or without a filesystem service, rejects when the read fails for a reason other than absence with `SkillError` `SKILL_READ_FAILED`, keeping the system error as `cause`; reads through the filesystem service keep its `FsError`.
+ 
+ -----
+ 
+@@ -106,7 +106,7 @@ The provider is built on two separations. First, catalog versus body: discovery
+ 
+ ### Discovery flow
+ 
+-Discovery resolves the root list for the lookup cwd, asks the watch manager to attach to each root, then scans each root's direct entries: directory bundles resolve `<name>/SKILL.md`, flat files resolve `<name>.md`. Each file is parsed for frontmatter — `name` must be kebab-case, `description` is required, and the invocation keys resolve through the strict boolean grammar — and candidates carry the root's source label and rank so the registry can merge them with other providers. Confirmed missing paths are valid empty state; malformed or non-text entries warn and skip.
++Discovery resolves the root list for the lookup cwd, asks the watch manager to attach to each root, then scans each root's direct entries: directory bundles resolve `<name>/SKILL.md`, flat files resolve `<name>.md`. Each file is parsed for frontmatter — `name` must be kebab-case, `description` is required, and the invocation keys resolve through the strict boolean grammar — and candidates carry the root's source label and rank so the registry can merge them with other providers. Confirmed missing paths are valid empty state; malformed or non-text entries warn and skip. A rejected entry is also reported in the observation's `skipped` list with an actionable reason (UTF-8 BOM, missing or invalid frontmatter, non-kebab name, invalid invocation), and the scanned roots travel in `roots`, so a consumer can explain an empty catalog; a directory without `SKILL.md` stays silent.
+ 
+ ### Watching and invalidation
+ 
+diff --git a/packages/skill/skill-filesystem/src/index.ts b/packages/skill/skill-filesystem/src/index.ts
+index a90bcf5e59..fdf8a348db 100644
+--- a/packages/skill/skill-filesystem/src/index.ts
++++ b/packages/skill/skill-filesystem/src/index.ts
+@@ -30,6 +30,8 @@ import {
+   type SkillProvider,
+   type SkillProviderControl,
+   type SkillProviderObservation,
++  type SkillRootObservation,
++  type SkillSkip,
+   type SkillSource,
+ } from '@deepseek-ai/dsh-skill'
+ 
+@@ -193,19 +195,26 @@ export class FileSystemSkillProvider implements SkillProvider {
+       complete = false
+     }
+     const candidates: SkillCandidate[] = []
++    const skipped: SkillSkip[] = []
+     for (const root of roots) {
+       options.signal?.throwIfAborted()
+       try {
+         const discovered = await discoverRoot(root, this.ctx, this.name)
+         options.signal?.throwIfAborted()
+-        candidates.push(...discovered)
++        candidates.push(...discovered.candidates)
++        skipped.push(...discovered.skipped)
+       } catch (error) {
+         options.signal?.throwIfAborted()
+         complete = false
+         this.ctx.logger.warn(`skill root "${root.path}" skipped: ${errorMessage(error)}. Other roots remain available; check this directory's permissions and symlinks. Discovery retries on the next lookup.`)
+       }
+     }
+-    return complete ? candidates : { candidates, complete }
++    return {
++      candidates,
++      complete,
++      skipped,
++      roots: roots.map(root => ({ path: root.path, source: root.source }) satisfies SkillRootObservation),
++    }
+   }
+ 
+   /**
+@@ -217,18 +226,19 @@ export class FileSystemSkillProvider implements SkillProvider {
+   async get(candidate: SkillCandidate, options: SkillLookupOptions): Promise<SkillDefinition | undefined> {
+     const locator = candidate.locator as LocalLocator
+     const parsed = await parseSkillFile(locator.path, this.ctx, options.signal, candidate.source === 'bundled')
+-    if (parsed === undefined) return undefined
++    if ('reason' in parsed) return undefined
++    const skill = parsed.skill
+     return {
+-      name: parsed.name,
+-      description: parsed.description,
+-      ...parsed.whenToUse !== undefined ? { whenToUse: parsed.whenToUse } : {},
+-      invocation: parsed.invocation,
++      name: skill.name,
++      description: skill.description,
++      ...skill.whenToUse !== undefined ? { whenToUse: skill.whenToUse } : {},
++      invocation: skill.invocation,
+       source: candidate.source,
+       provider: this.name,
+       resourceBase: { kind: 'directory', path: locator.directory },
+-      path: parsed.path,
+-      ...parsed.metadata !== undefined ? { metadata: parsed.metadata } : {},
+-      content: parsed.content,
++      path: skill.path,
++      ...skill.metadata !== undefined ? { metadata: skill.metadata } : {},
++      content: skill.content,
+     }
+   }
+ 
+@@ -735,8 +745,14 @@ function hasErrorCode(error: unknown, code: string): boolean {
+   return typeof error === 'object' && error !== null && 'code' in error && error.code === code
+ }
+ 
+-async function discoverRoot(root: SkillRoot, ctx: Context, provider: string): Promise<SkillCandidate[]> {
+-  const skills: SkillCandidate[] = []
++interface DiscoveredRoot {
++  candidates: SkillCandidate[]
++  skipped: SkillSkip[]
++}
++
++async function discoverRoot(root: SkillRoot, ctx: Context, provider: string): Promise<DiscoveredRoot> {
++  const candidates: SkillCandidate[] = []
++  const skipped: SkillSkip[] = []
+   const entries = await listSkillRootEntries(root, ctx)
+   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+     if (root.skipSystem && entry.name === '.system') continue
+@@ -747,22 +763,26 @@ async function discoverRoot(root: SkillRoot, ctx: Context, provider: string): Pr
+         : undefined
+     if (locator === undefined) continue
+     const parsed = await parseSkillFile(locator.path, ctx, undefined, root.trustedHost === true)
+-    if (parsed === undefined) continue
+-    skills.push({
+-      name: parsed.name,
+-      description: parsed.description,
+-      ...parsed.whenToUse !== undefined ? { whenToUse: parsed.whenToUse } : {},
+-      invocation: parsed.invocation,
++    if ('reason' in parsed) {
++      if (parsed.absent !== true) skipped.push({ path: locator.path, reason: parsed.reason })
++      continue
++    }
++    const skill = parsed.skill
++    candidates.push({
++      name: skill.name,
++      description: skill.description,
++      ...skill.whenToUse !== undefined ? { whenToUse: skill.whenToUse } : {},
++      invocation: skill.invocation,
+       provider,
+       source: root.source,
+       rank: root.rank,
+       locator,
+       resourceBase: { kind: 'directory', path: locator.directory },
+-      path: parsed.path,
+-      ...parsed.metadata !== undefined ? { metadata: parsed.metadata } : {},
++      path: skill.path,
++      ...skill.metadata !== undefined ? { metadata: skill.metadata } : {},
+     })
+   }
+-  return skills
++  return { candidates, skipped }
+ }
+ 
+ async function listSkillRootEntries(root: SkillRoot, ctx: Context): Promise<SkillRootEntry[]> {
+@@ -809,48 +829,56 @@ async function listSkillRootEntriesFromNode(root: SkillRoot, ctx: Context): Prom
+   return result
+ }
+ 
+-async function parseSkillFile(path: string, ctx: Context, signal?: AbortSignal, trustedHost = false): Promise<ParsedSkill | undefined> {
++type SkillParseResult = { readonly skill: ParsedSkill } | { readonly reason: string; readonly absent?: true }
++
++async function parseSkillFile(path: string, ctx: Context, signal?: AbortSignal, trustedHost = false): Promise<SkillParseResult> {
+   const raw = await readSkillText(ctx, path, signal, trustedHost)
+   signal?.throwIfAborted()
+   if (raw === undefined) {
+-    return undefined
++    return { reason: 'file does not exist', absent: true }
++  }
++  if (raw.content.startsWith('\uFEFF')) {
++    ctx.logger.warn(`skill file ${path} ignored: starts with a UTF-8 BOM`)
++    return { reason: 'file starts with a UTF-8 BOM; save it as UTF-8 without a BOM' }
+   }
+   let parsed
+   try {
+     parsed = parseFrontmatter(raw.content)
+   } catch (error) {
+     ctx.logger.warn(`skill file ${path} ignored: invalid YAML frontmatter: ${errorMessage(error)}`)
+-    return undefined
++    return { reason: `invalid YAML frontmatter: ${errorMessage(error)}` }
+   }
+   if (!parsed) {
+     ctx.logger.warn(`skill file ${path} ignored: missing YAML frontmatter`)
+-    return undefined
++    return { reason: 'missing YAML frontmatter: the first line must be ---' }
+   }
+   const name = stringField(parsed.data, 'name')
+   const description = stringField(parsed.data, 'description')
+   if (name === undefined || description === undefined) {
+     ctx.logger.warn(`skill file ${path} ignored: frontmatter requires name and description`)
+-    return undefined
++    return { reason: 'frontmatter requires name and description' }
+   }
+   if (!isSkillName(name)) {
+     ctx.logger.warn(`skill file ${path} ignored: invalid skill name "${name}"`)
+-    return undefined
++    return { reason: `invalid skill name "${name}": use lowercase letters, digits, and single hyphens` }
+   }
+   let invocation
+   try {
+     invocation = parseInvocationPolicy(parsed.data)
+   } catch (error) {
+     ctx.logger.warn(`skill file ${path} ignored: invalid invocation frontmatter: ${errorMessage(error)}`)
+-    return undefined
++    return { reason: `invalid invocation frontmatter: ${errorMessage(error)}` }
+   }
+   return {
+-    name,
+-    description,
+-    ...optionalString(parsed.data, 'whenToUse'),
+-    invocation,
+-    ...optionalMetadata(parsed.data),
+-    path: raw.path,
+-    content: parsed.body.trim(),
++    skill: {
++      name,
++      description,
++      ...optionalString(parsed.data, 'whenToUse'),
++      invocation,
++      ...optionalMetadata(parsed.data),
++      path: raw.path,
++      content: parsed.body.trim(),
++    },
+   }
+ }
+ 
+diff --git a/packages/skill/skill-filesystem/tests/skill-filesystem-watcher.spec.ts b/packages/skill/skill-filesystem/tests/skill-filesystem-watcher.spec.ts
+index 34de350b11..e9f6a8a594 100644
+--- a/packages/skill/skill-filesystem/tests/skill-filesystem-watcher.spec.ts
++++ b/packages/skill/skill-filesystem/tests/skill-filesystem-watcher.spec.ts
+@@ -180,7 +180,7 @@ describe('skill-filesystem watcher failures', () => {
+       watch: true,
+       watchPollIntervalMs: 10,
+     })
+-    expect(await ctx.skills.snapshot()).toEqual({ skills: [], complete: true })
++    expect(await ctx.skills.snapshot()).toMatchObject({ skills: [], complete: true })
+     expect(watcherHarness.watchFiles).toHaveLength(2)
+     let invalidations = 0
+     ctx.on('skills/change', () => { invalidations += 1 })
+@@ -338,7 +338,7 @@ describe('skill-filesystem watcher failures', () => {
+     await rm(root, { recursive: true })
+     original.emitter.emit('unlink', join(original.path, 'old-skill/SKILL.md'))
+     await settle()
+-    expect(await ctx.skills.snapshot()).toEqual({ skills: [], complete: true })
++    expect(await ctx.skills.snapshot()).toMatchObject({ skills: [], complete: true })
+ 
+     const missingRoot = watcherHarness.watchFiles.find(control => control.path === original.path)
+     expect(missingRoot).toBeDefined()
+diff --git a/packages/skill/skill-filesystem/tests/skill-filesystem.spec.ts b/packages/skill/skill-filesystem/tests/skill-filesystem.spec.ts
+index 977efbf1b3..a043478ac7 100644
+--- a/packages/skill/skill-filesystem/tests/skill-filesystem.spec.ts
++++ b/packages/skill/skill-filesystem/tests/skill-filesystem.spec.ts
+@@ -178,6 +178,44 @@ async function waitFor<T>(read: () => Promise<T>, accept: (value: T) => boolean)
+   }
+ }
+ 
++describe('skill discovery diagnostics', () => {
++  it('reports skipped entries with actionable reasons and the roots it scanned', async () => {
++    const home = await tempDir('skill-diag-home')
++    const project = await tempDir('skill-diag-project')
++    await mkdir(join(project, '.git'), { recursive: true })
++    const root = join(project, '.dsh/skills')
++    await writeSkill(root, 'good-skill', 'loads normally')
++    await mkdir(join(root, 'bad-name'), { recursive: true })
++    await writeFile(join(root, 'bad-name', 'SKILL.md'), '---\nname: 日报书写\ndescription: bad name\n---\n')
++    await mkdir(join(root, 'bom'), { recursive: true })
++    await writeFile(join(root, 'bom', 'SKILL.md'), '\uFEFF---\nname: bom-skill\ndescription: has a BOM\n---\n')
++
++    const ctx = await setupLocal(home)
++    const snapshot = await ctx.skills.snapshot({ cwd: project })
++
++    expect(snapshot.skills.map(skill => skill.name)).toEqual(['good-skill'])
++    expect(snapshot.skipped.map(skip => skip.path)).toEqual([
++      join(root, 'bad-name', 'SKILL.md'),
++      join(root, 'bom', 'SKILL.md'),
++    ])
++    expect(snapshot.skipped[0]?.reason).toContain('invalid skill name')
++    expect(snapshot.skipped[1]?.reason).toContain('BOM')
++    expect(snapshot.roots).toContainEqual({ path: root, source: 'project-dsh' })
++  })
++
++  it('invalidate() rescans roots so a new skill appears without a watcher event', async () => {
++    const home = await tempDir('skill-refresh-home')
++    const ctx = await setupLocal(home)
++    const root = join(home, '.dsh/skills')
++
++    expect((await ctx.skills.snapshot()).skills).toEqual([])
++    await writeSkill(root, 'late-skill', 'appears after an explicit refresh')
++    expect((await ctx.skills.snapshot()).skills).toEqual([])
++    ctx.skills.invalidate()
++    expect((await ctx.skills.snapshot()).skills.map(skill => skill.name)).toEqual(['late-skill'])
++  })
++})
++
+ describe('dsh-skill-filesystem plugin exports', () => {
+   it('declares stable plugin metadata', () => {
+     expect(SkillFileSystem.name).toBe('skill-filesystem')
+@@ -632,7 +670,7 @@ describe('FileSystemSkillProvider', () => {
+       { kind: 'present', version: brandString<FsVersion>('failed-read') },
+       { name: 'edit' },
+     )
+-    expect(await ctx.skills.snapshot()).toEqual({ skills: [], complete: false })
++    expect(await ctx.skills.snapshot()).toMatchObject({ skills: [], complete: false })
+ 
+     fs.failListDirPaths.clear()
+     expect(await ctx.skills.snapshot()).toMatchObject({
+@@ -703,7 +741,7 @@ describe('FileSystemSkillProvider', () => {
+ 
+     fs.missingReadPaths.add(path)
+     invalidate()
+-    expect(await ctx.skills.snapshot()).toEqual({ skills: [], complete: true })
++    expect(await ctx.skills.snapshot()).toMatchObject({ skills: [], complete: true })
+     fs.missingReadPaths.clear()
+     invalidate()
+     expect(await ctx.skills.snapshot()).toMatchObject({
+diff --git a/packages/skill/skill/README.md b/packages/skill/skill/README.md
+index 4e0c78b16e..30c588e1af 100644
+--- a/packages/skill/skill/README.md
++++ b/packages/skill/skill/README.md
+@@ -91,7 +91,7 @@ The registry is host+per-scope layered, the shape the tools registry established
+ 
+ ### Catalog collection
+ 
+-A read (`list`/`snapshot`) collects each layer's candidates: runtime skills first, then each provider's `list()` result, awaiting providers sequentially and containing failures. Candidates are validated, deduplicated within the layer, and merged across layers; summaries sort by name. Completed collections are cached per cwd, scope chain, and revision up to `collectCacheMaxEntries`; an in-flight collection retries once when a provider or runtime mutation bumps the revision mid-read, and a second change returns the latest candidates as an incomplete, uncached observation.
++A read (`list`/`snapshot`) collects each layer's candidates: runtime skills first, then each provider's `list()` result, awaiting providers sequentially and containing failures. Candidates are validated, deduplicated within the layer, and merged across layers; summaries sort by name. Completed collections are cached per cwd, scope chain, and revision up to `collectCacheMaxEntries`; an in-flight collection retries once when a provider or runtime mutation bumps the revision mid-read, and a second change returns the latest candidates as an incomplete, uncached observation. A provider may also report the roots it scanned and the entries it rejected; the snapshot exposes both as `roots` and `skipped`, deduplicated by path, so a consumer can explain an empty catalog without re-reading the filesystem.
+ 
+ ### Loading and staleness
+ 
+@@ -99,7 +99,7 @@ A read (`list`/`snapshot`) collects each layer's candidates: runtime skills firs
+ 
+ ### Invalidation
+ 
+-The registry has no TTL: only a provider calling its registration-scoped `invalidate()`, or a runtime registration or disposal, clears completed catalogs. Each invalidation bumps a revision, clears the cache, and emits the unfiltered `skills/change` event; consumers refetch with their own lookup options. `invalidate()` takes effect only while the exact registration that received it is still active, so a late callback cannot disturb a replacement provider with the same name.
++The registry has no TTL: only a provider calling its registration-scoped `invalidate()`, or a runtime registration or disposal, clears completed catalogs. Each invalidation bumps a revision, clears the cache, and emits the unfiltered `skills/change` event; consumers refetch with their own lookup options. `invalidate()` takes effect only while the exact registration that received it is still active, so a late callback cannot disturb a replacement provider with the same name. A consumer that owns an explicit refresh, such as the VS Code Skills page, calls the registry's own `invalidate()` to rescan without waiting for a provider callback or a file watcher event.
+ 
+ </details>
+ 
+diff --git a/packages/skill/skill/src/index.ts b/packages/skill/skill/src/index.ts
+index 974b35ce0f..1433886a5a 100644
+--- a/packages/skill/skill/src/index.ts
++++ b/packages/skill/skill/src/index.ts
+@@ -230,12 +230,32 @@ export function escapeText(value: string): string {
+   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+ }
+ 
++/** One root a provider scanned for skills, reported so consumers can explain an empty catalog. */
++export interface SkillRootObservation {
++  /** Absolute directory the provider read. */
++  readonly path: string
++  /** Source bucket that owns this root. */
++  readonly source: SkillSource
++}
++
++/** One entry a provider could not load as a skill, with the reason a user can act on. */
++export interface SkillSkip {
++  /** Absolute path of the ignored file or directory entry. */
++  readonly path: string
++  /** Actionable reason discovery rejected the entry. */
++  readonly reason: string
++}
++
+ /** One catalog observation plus whether discovery completed within a stable catalog revision. */
+ export interface SkillCatalogSnapshot {
+   /** Sorted invocation-neutral summaries collected in this observation. */
+   readonly skills: SkillSummary[]
+   /** Whether every registered provider completed without a concurrent catalog revision. */
+   readonly complete: boolean
++  /** Entries that were found but rejected, deduplicated by path. */
++  readonly skipped: readonly SkillSkip[]
++  /** Roots scanned by the contributing providers, deduplicated by path. */
++  readonly roots: readonly SkillRootObservation[]
+ }
+ 
+ /** Provider candidates plus whether the current discovery is authoritative. */
+@@ -244,6 +264,10 @@ export interface SkillProviderObservation {
+   readonly candidates: readonly SkillCandidate[]
+   /** Whether discovery completed and these candidates may be cached. */
+   readonly complete: boolean
++  /** Entries the provider found but rejected, when it can report them. */
++  readonly skipped?: readonly SkillSkip[]
++  /** Roots the provider scanned, when it can report them. */
++  readonly roots?: readonly SkillRootObservation[]
+ }
+ 
+ /** Provider interface for one source of skills, such as local directories or a remote registry. */
+@@ -318,11 +342,18 @@ interface RegisteredProvider {
+ 
+ interface LayerCollectResult {
+   entries: IndexedCandidate[]
++  skipped: SkillSkip[]
++  roots: SkillRootObservation[]
+   cacheable: boolean
+ }
+ 
+-interface CollectResult {
++interface CollectedCatalog {
+   entries: Map<string, IndexedCandidate>
++  skipped: SkillSkip[]
++  roots: SkillRootObservation[]
++}
++
++interface CollectResult extends CollectedCatalog {
+   cacheable: boolean
+ }
+ 
+@@ -366,7 +397,7 @@ export class SkillRegistry extends Service {
+     scope => new SkillLayer(scope),
+     () => { this.invalidateCache() },
+   )
+-  private readonly collectCache = new Map<string, Map<string, IndexedCandidate>>()
++  private readonly collectCache = new Map<string, CollectedCatalog>()
+   private revision = 0
+   private nextProviderOrder = 0
+   /** Stable identities for cache keys; scope keys are opaque identity-compared objects. */
+@@ -488,9 +519,20 @@ export class SkillRegistry extends Service {
+         .map(entry => toSummary(entry.candidate))
+         .sort(compareSkillSummary),
+       complete: collected.cacheable,
++      skipped: collected.skipped,
++      roots: collected.roots,
+     }
+   }
+ 
++  /**
++   * Discard cached catalogs and notify observers so the next read rescans every
++   * provider. Consumers call this for an explicit refresh that must not depend
++   * on file watchers, which can miss changes on network paths.
++   */
++  invalidate(): void {
++    this.invalidateCache()
++  }
++
+   /**
+    * Load and validate the winning candidate, passing its opaque discovery locator back to the
+    * provider. Cancellation is rechecked after selection, including cache hits, and raced against
+@@ -529,7 +571,7 @@ export class SkillRegistry extends Service {
+       // and only a chain-bearing key makes the next read see the new preset.
+       const key = this.collectCacheKey(options.cwd, scopeChainOf(options.scope), revision)
+       const cached = this.collectCache.get(key)
+-      if (cached !== undefined) return { entries: cached, cacheable: true }
++      if (cached !== undefined) return { ...cached, cacheable: true }
+ 
+       const result = await this.collectFresh(options)
+       throwIfAborted(options.signal)
+@@ -538,10 +580,10 @@ export class SkillRegistry extends Service {
+           attempt += 1
+           continue
+         }
+-        return { entries: result.entries, cacheable: false }
++        return { entries: result.entries, skipped: result.skipped, roots: result.roots, cacheable: false }
+       }
+       if (result.cacheable) {
+-        this.collectCache.set(key, result.entries)
++        this.collectCache.set(key, { entries: result.entries, skipped: result.skipped, roots: result.roots })
+         if (this.collectCache.size > this.collectCacheMaxEntries) {
+           const oldest = this.collectCache.keys().next() as IteratorYieldResult<string>
+           this.collectCache.delete(oldest.value)
+@@ -558,13 +600,17 @@ export class SkillRegistry extends Service {
+     // duplicates only within one layer.
+     const layers = [this.layers.global, ...this.layers.chainLayers(options.scope)]
+     const merged = new Map<string, IndexedCandidate>()
++    const skipped = new Map<string, SkillSkip>()
++    const roots = new Map<string, SkillRootObservation>()
+     let cacheable = true
+     for (const layer of layers) {
+       const collected = await this.collectLayer(layer, options)
+       if (!collected.cacheable) cacheable = false
+       for (const entry of collected.entries) merged.set(entry.candidate.name, entry)
++      for (const skip of collected.skipped) if (!skipped.has(skip.path)) skipped.set(skip.path, skip)
++      for (const root of collected.roots) if (!roots.has(root.path)) roots.set(root.path, root)
+     }
+-    return { entries: merged, cacheable }
++    return { entries: merged, skipped: [...skipped.values()], roots: [...roots.values()], cacheable }
+   }
+ 
+   private async collectLayer(layer: SkillLayer, options: SkillLookupOptions): Promise<LayerCollectResult> {
+@@ -581,12 +627,14 @@ export class SkillRegistry extends Service {
+       seen.add(skill.name)
+       result.push(entry)
+     }
+-    return { entries: result, cacheable: collected.cacheable }
++    return { entries: result, skipped: collected.skipped, roots: collected.roots, cacheable: collected.cacheable }
+   }
+ 
+   private async listLayerCandidates(layer: SkillLayer, options: SkillLookupOptions): Promise<LayerCollectResult> {
+     throwIfAborted(options.signal)
+     const candidates: IndexedCandidate[] = []
++    const skipped: SkillSkip[] = []
++    const roots: SkillRootObservation[] = []
+     let cacheable = true
+     let runtimeOrder = 0
+     for (const skill of [...layer.runtime.values()].sort((a, b) => compareCodePoints(a.name, b.name))) {
+@@ -612,13 +660,15 @@ export class SkillRegistry extends Service {
+       if (output === undefined) continue
+       const observation = normalizeProviderObservation(output, provider.name)
+       if (!observation.complete) cacheable = false
++      if (observation.skipped !== undefined) skipped.push(...observation.skipped)
++      if (observation.roots !== undefined) roots.push(...observation.roots)
+       for (const candidate of observation.candidates) {
+         validateCandidate(candidate, provider.name)
+         candidates.push({ candidate, provider, providerOrder: order, localOrder, layer })
+         localOrder += 1
+       }
+     }
+-    return { entries: candidates, cacheable }
++    return { entries: candidates, skipped, roots, cacheable }
+   }
+ 
+   private invalidateCache(): void {
+@@ -673,6 +723,12 @@ function normalizeProviderObservation(output: unknown, providerName: string): Sk
+   if (!Array.isArray(observation.candidates) || typeof observation.complete !== 'boolean') {
+     throw invalidProviderObservation(providerName)
+   }
++  if (observation.skipped !== undefined && !Array.isArray(observation.skipped)) {
++    throw invalidProviderObservation(providerName)
++  }
++  if (observation.roots !== undefined && !Array.isArray(observation.roots)) {
++    throw invalidProviderObservation(providerName)
++  }
+   return observation as SkillProviderObservation
+ }
+ 
+diff --git a/packages/skill/skill/tests/skill.spec.ts b/packages/skill/skill/tests/skill.spec.ts
+index 3fb12bdd3b..da538a05ad 100644
+--- a/packages/skill/skill/tests/skill.spec.ts
++++ b/packages/skill/skill/tests/skill.spec.ts
+@@ -708,6 +708,50 @@ describe('SkillRegistry registry', () => {
+     expect(listCalls).toBe(3)
+   })
+ 
++  it('reports provider skipped entries and scanned roots in the catalog snapshot', async () => {
++    const ctx = new Context()
++    await ctx.plugin(SkillRegistry)
++    registerProvider(ctx, {
++      name: 'diagnostic',
++      async list() {
++        return {
++          candidates: [],
++          complete: true,
++          skipped: [{ path: '/skills/broken/SKILL.md', reason: 'invalid skill name "x"' }],
++          roots: [{ path: '/skills', source: 'custom' }],
++        }
++      },
++      async get() {
++        return undefined
++      },
++    })
++
++    const snapshot = await ctx.skills.snapshot()
++    expect(snapshot.skipped).toEqual([{ path: '/skills/broken/SKILL.md', reason: 'invalid skill name "x"' }])
++    expect(snapshot.roots).toEqual([{ path: '/skills', source: 'custom' }])
++  })
++
++  it('invalidate() rescans providers that did not request invalidation', async () => {
++    const ctx = new Context()
++    await ctx.plugin(SkillRegistry)
++    let names = ['first-skill']
++    registerProvider(ctx, {
++      name: 'refreshable',
++      async list() {
++        return names.map(name => ({ ...memorySkill(name, name, 10), provider: 'refreshable' }))
++      },
++      async get(candidate) {
++        return { ...candidate, content: 'body' }
++      },
++    })
++
++    expect((await ctx.skills.list()).map(skill => skill.name)).toEqual(['first-skill'])
++    names = ['second-skill']
++    expect((await ctx.skills.list()).map(skill => skill.name)).toEqual(['first-skill'])
++    ctx.skills.invalidate()
++    expect((await ctx.skills.list()).map(skill => skill.name)).toEqual(['second-skill'])
++  })
++
+   it('invalidates only the exact registered provider and ignores its late callbacks', async () => {
+     const ctx = new Context()
+     await ctx.plugin(SkillRegistry)
+@@ -854,6 +898,8 @@ describe('SkillRegistry registry', () => {
+         source: 'memory',
+       }],
+       complete: false,
++      skipped: [],
++      roots: [],
+     })
+     expect(listCalls).toBe(2)
+ 
